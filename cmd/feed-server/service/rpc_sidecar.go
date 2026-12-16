@@ -39,6 +39,7 @@ import (
 	"github.com/TencentBlueKing/bk-bscp/pkg/logs"
 	pbcs "github.com/TencentBlueKing/bk-bscp/pkg/protocol/cache-service"
 	pbbase "github.com/TencentBlueKing/bk-bscp/pkg/protocol/core/base"
+	pbcontent "github.com/TencentBlueKing/bk-bscp/pkg/protocol/core/content"
 	pbkv "github.com/TencentBlueKing/bk-bscp/pkg/protocol/core/kv"
 	pbfs "github.com/TencentBlueKing/bk-bscp/pkg/protocol/feed-server"
 	"github.com/TencentBlueKing/bk-bscp/pkg/runtime/jsoni"
@@ -491,7 +492,8 @@ func resolveProjectEnvFromReq(im *sfs.IncomingMeta, appCache AppCacheInterface, 
 }
 
 // getWaitTimeMil 流量控制
-func (s *Service) getWaitTimeMil(req *pbfs.GetDownloadURLReq, app *pkgtypes.AppCacheMeta) int64 {
+func (s *Service) getWaitTimeMil(req *pbfs.GetDownloadURLReq, content *pbcontent.ContentSpec,
+	app *pkgtypes.AppCacheMeta) int64 {
 	if !s.rl.Enable() {
 		return 0
 	}
@@ -502,12 +504,12 @@ func (s *Service) getWaitTimeMil(req *pbfs.GetDownloadURLReq, app *pkgtypes.AppC
 	// 多个大文件的持续下载，会影响到限流器流控的精确性，当前暂时只计入每个大文件首次一秒内的流控情况，后续的流量消耗不计入
 	var gWaitTimeMil, bWaitTimeMil int64
 	bandwidth := int(s.rl.ClientBandwidth()) * ratelimiter.MB
-	if int(req.FileMeta.CommitSpec.Content.ByteSize) > bandwidth {
+	if int(content.ByteSize) > bandwidth {
 		gWaitTimeMil = s.rl.Global().WaitTimeMil(bandwidth)
 		bWaitTimeMil = s.rl.UseBiz(uint(req.BizId)).WaitTimeMil(bandwidth)
 	} else {
-		gWaitTimeMil = s.rl.Global().WaitTimeMil(int(req.FileMeta.CommitSpec.Content.ByteSize))
-		bWaitTimeMil = s.rl.UseBiz(uint(req.BizId)).WaitTimeMil(int(req.FileMeta.CommitSpec.Content.ByteSize))
+		gWaitTimeMil = s.rl.Global().WaitTimeMil(int(content.ByteSize))
+		bWaitTimeMil = s.rl.UseBiz(uint(req.BizId)).WaitTimeMil(int(content.ByteSize))
 	}
 
 	// 分别统计全局和业务粒度流控情况
@@ -525,7 +527,7 @@ func (s *Service) getWaitTimeMil(req *pbfs.GetDownloadURLReq, app *pkgtypes.AppC
 	logs.Warnf("rateLimiter: biz[%d] app[%s] download is limited, file name=%s, size=%s, waitTimeMil=%d, globalCount=%d, bizCount=%d", // nolint
 		req.BizId, app.Name,
 		req.FileMeta.ConfigItemSpec.Name,
-		humanize.Bytes(req.FileMeta.CommitSpec.Content.ByteSize),
+		humanize.Bytes(content.ByteSize),
 		wt,
 		gs.DelayCnt,
 		bs.DelayCnt,
@@ -577,19 +579,28 @@ func (s *Service) GetDownloadURL(ctx context.Context, req *pbfs.GetDownloadURLRe
 		return nil, status.Error(codes.PermissionDenied, "no permission to download file")
 	}
 
+	// 不信任客户端提交的签名与大小，按已授权的业务、应用、配置项路径与文件名回查服务端当前发布记录
+	releasedCI, err := resolveAuthorizedReleasedConfigItem(im.Kit, s.bll.Release(), req.BizId, projectID, envID,
+		req.FileMeta.ConfigItemAttachment.AppId, app.Name, req.FileMeta.ConfigItemSpec.Path,
+		req.FileMeta.ConfigItemSpec.Name, req.FileMeta.CommitSpec.GetContent().GetSignature())
+	if err != nil {
+		return nil, err
+	}
+	content := releasedCI.CommitSpec.GetContent()
+
 	// range download swap buffer size is 2MB, so we need to set the permits to byteSize / 2MB,
 	// and then set permits to twice to left space for retry.
-	fetchLimit := uint32(req.FileMeta.CommitSpec.Content.ByteSize/1024) + 1
+	fetchLimit := uint32(content.ByteSize/1024) + 1
 
 	// 生成下载链接
 	im.Kit.BizID = req.BizId
-	downloadLink, err := s.provider.DownloadLink(im.Kit, req.FileMeta.CommitSpec.Content.Signature, fetchLimit)
+	downloadLink, err := s.provider.DownloadLink(im.Kit, content.Signature, fetchLimit)
 	if err != nil {
 		return nil, status.Errorf(codes.Aborted, "generate temp download url failed, %s", err.Error())
 	}
 
 	// 流量控制
-	waitTimeMil := s.getWaitTimeMil(req, app)
+	waitTimeMil := s.getWaitTimeMil(req, content, app)
 
 	resp := &pbfs.GetDownloadURLResp{
 		Url:         downloadLink[0], // 保留Url兼容老版客户端，DownloadLink方法返回无错误则downloadLink长度必大于0，无需判断
@@ -814,6 +825,50 @@ func (s *Service) ListApps(ctx context.Context, req *pbfs.ListAppsReq) (*pbfs.Li
 	return r, nil
 }
 
+// releasedMetaLister 按应用实例维度查询当前已发布元数据，供下载链路回查服务端记录的提交签名。
+type releasedMetaLister interface {
+	ListAppLatestReleaseMeta(kt *kit.Kit, opts *types.AppInstanceMeta) (*types.AppLatestReleaseMeta, error)
+}
+
+// resolveAuthorizedReleasedConfigItem 按已鉴权的业务、应用、配置项路径与文件名回查服务端当前已发布配置项。
+// 下载链路禁止信任客户端提交的 CommitSpec/Signature，clientSignature 仅用于审计日志比对，不参与签名选择。
+func resolveAuthorizedReleasedConfigItem(kt *kit.Kit, releases releasedMetaLister,
+	bizID, projectID, envID, appID uint32, appName, filePath, fileName, clientSignature string) (
+	*types.ReleasedCIMeta, error) {
+	// AsyncDownloadReq/GetDownloadURLReq 不携带实例 UID 与标签，按默认发布组解析当前发布记录
+	meta := &types.AppInstanceMeta{
+		BizID:     bizID,
+		AppID:     appID,
+		App:       appName,
+		ProjectID: projectID,
+		EnvID:     envID,
+	}
+
+	latest, err := releases.ListAppLatestReleaseMeta(kt, meta)
+	if err != nil {
+		return nil, err
+	}
+
+	ci := findMatchingConfigItem(filePath, fileName, latest.ConfigItems)
+	if ci == nil {
+		return nil, status.Errorf(codes.NotFound, "config item %s not found in current release",
+			path.Join(filePath, fileName))
+	}
+
+	signature := ci.CommitSpec.GetContent().GetSignature()
+	if signature == "" {
+		return nil, status.Errorf(codes.Aborted, "config item %s has no signature in current release",
+			path.Join(filePath, fileName))
+	}
+
+	if clientSignature != "" && clientSignature != signature {
+		logs.CtxWarnf(kt.Ctx, "download request signature differs from current release, client signature ignored, biz_id: %d, app: %s, file: %s/%s",
+			bizID, appName, filePath, fileName)
+	}
+
+	return ci, nil
+}
+
 // AsyncDownload 异步 p2p 下载，文件名为 sha256
 func (s *Service) AsyncDownload(ctx context.Context, req *pbfs.AsyncDownloadReq) (*pbfs.AsyncDownloadResp, error) {
 	im, err := sfs.ParseFeedIncomingContext(ctx)
@@ -863,6 +918,18 @@ func (s *Service) AsyncDownload(ctx context.Context, req *pbfs.AsyncDownloadReq)
 		return nil, status.Error(codes.FailedPrecondition, "p2p download is disabled in server")
 	}
 
+	// 不信任客户端提交的签名，按已授权的业务、应用、配置项路径与文件名回查服务端当前发布记录
+	releasedCI, err := resolveAuthorizedReleasedConfigItem(im.Kit, s.bll.Release(), req.BizId, projectID, envID,
+		req.FileMeta.ConfigItemAttachment.AppId, app.Name, req.FileMeta.ConfigItemSpec.Path,
+		req.FileMeta.ConfigItemSpec.Name, req.FileMeta.CommitSpec.GetContent().GetSignature())
+	if err != nil {
+		logs.CtxErrorf(im.Kit.Ctx, "async download resolve released config item failed, biz_id: %d, app_id: %d, file: %s/%s, duration_ms: %d, err: %v",
+			req.BizId, req.FileMeta.ConfigItemAttachment.AppId, req.FileMeta.ConfigItemSpec.Path,
+			req.FileMeta.ConfigItemSpec.Name, time.Since(start).Milliseconds(), err)
+		return nil, err
+	}
+	signature := releasedCI.CommitSpec.GetContent().GetSignature()
+
 	// 获取客户端信息，check 是否支持 p2p 下载
 	agentInfoStart := time.Now()
 	clientAgentID, clientContainerID, err := s.getAsyncDownloadAgentInfo(im.Kit.Ctx, req)
@@ -897,8 +964,7 @@ func (s *Service) AsyncDownload(ctx context.Context, req *pbfs.AsyncDownloadReq)
 	createTaskStart := time.Now()
 	taskID, err := s.bll.AsyncDownload().CreateAsyncDownloadTask(im.Kit, req.BizId,
 		req.FileMeta.ConfigItemAttachment.AppId, req.FileMeta.ConfigItemSpec.Path, req.FileMeta.ConfigItemSpec.Name,
-		clientAgentID, clientContainerID, req.FileMeta.ConfigItemSpec.Permission.User, req.FileDir,
-		req.FileMeta.CommitSpec.Content.Signature)
+		clientAgentID, clientContainerID, req.FileMeta.ConfigItemSpec.Permission.User, req.FileDir, signature)
 	if err != nil {
 		logs.CtxErrorf(im.Kit.Ctx, "async download create task failed, biz_id: %d, app_id: %d, agent_id: %s, duration_ms: %d, step_duration_ms: %d, err: %v",
 			req.BizId, req.FileMeta.ConfigItemAttachment.AppId, clientAgentID, time.Since(start).Milliseconds(),
